@@ -830,6 +830,156 @@
     window.addEventListener("pageshow", function () { typed = false; forceEmpty(); });
   }
 
+  /* ------------------------------------- インスタの投稿から記事をまるごと作る */
+  // 投稿を選ぶと、タイトル・本文・写真や動画・サムネイルを入れる。保存はご本人が押す。
+  var igDraftOpen = document.getElementById("igDraftOpen");
+  if (igDraftOpen) {
+    var postModal = document.getElementById("igPostModal");
+    var postGrid = document.getElementById("igPostGrid");
+    var postMore = document.getElementById("igPostMore");
+    var postMoreBtn = document.getElementById("igPostMoreBtn");
+    var postEnd = document.getElementById("igPostEnd");
+    var postNext = "";
+    var postsLoaded = false;
+    var drafting = false;
+
+    var fetchPosts = function (after) {
+      return fetch("/api/instagram/posts" + (after ? "?after=" + encodeURIComponent(after) : ""))
+        .then(function (r) { return r.json(); });
+    };
+    var closePosts = function () {
+      if (!drafting) postModal.classList.remove("is-open");
+    };
+    var fieldOf = function (path) {
+      return document.querySelector('[data-path="' + path + '"]');
+    };
+    var hasContent = function () {
+      var t = fieldOf("meta.title"), b = fieldOf("body"), th = fieldOf("meta.thumbnail");
+      return !!((t && t.value.trim()) || (b && b.value.trim()) || (th && th.value));
+    };
+
+    var fillDraft = function (d) {
+      var t = fieldOf("meta.title"), b = fieldOf("body"), th = fieldOf("meta.thumbnail");
+      if (t) { t.__touched = true; t.value = d.title || ""; }
+      if (b) { b.__touched = true; b.value = d.body || ""; }
+      if (th) setImageField(th.closest(".imgfield"), d.thumbnail || "");
+      dirty = true;
+      window.onbeforeunload = function () { return "保存していない変更があります。"; };
+      [t, b, th && th.closest(".imgfield")].forEach(function (el) {
+        if (!el) return;
+        el.classList.add("is-filled");
+        setTimeout(function () { el.classList.remove("is-filled"); }, 2400);
+      });
+    };
+
+    var pickPost = function (post, tile) {
+      if (drafting) return;
+      if (hasContent() && !confirm("今入っているタイトル・本文・サムネイルを、この投稿の内容に置きかえます。よろしいですか？")) return;
+      drafting = true;
+      postModal.classList.add("is-busy");
+      tile.classList.add("is-chosen");
+      var label = tile.querySelector("span");
+      var before = label.textContent;
+      label.textContent = "写真・動画を取り込んでいます…（" + post.count + "点）";
+      var done = function () {
+        drafting = false;
+        postModal.classList.remove("is-busy");
+        tile.classList.remove("is-chosen");
+        label.textContent = before;
+      };
+      fetch("/api/instagram/draft", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ id: post.id })
+      })
+        .then(function (r) { return r.json(); })
+        .then(function (d) {
+          done();
+          if (!d.ok) { alert(d.error || "取り込めませんでした"); return; }
+          fillDraft(d);
+          closePosts();
+          window.scrollTo({ top: 0, behavior: "smooth" });
+          toast("インスタの投稿から下書きを作りました。内容を確かめて「保存する」を押してください。");
+          var notes = [];
+          if (d.skipped) notes.push(d.skipped + "点は、大きすぎるなどの理由で入れられませんでした。");
+          if (d.fallback) notes.push(d.fallback + "点の動画は取り込めなかったため、表紙の画像を入れました。");
+          if (notes.length) alert(notes.join("\n"));
+        })
+        .catch(function () { done(); alert("取り込みに失敗しました。もう一度お試しください。"); });
+    };
+
+    var addPosts = function (items, next) {
+      items.forEach(function (post) {
+        var b = document.createElement("button");
+        b.type = "button";
+        var kind = (post.count > 1 ? post.count + "点" : "") +
+                   (post.videos ? (post.count > 1 ? "・動画あり" : "動画") : "");
+        b.innerHTML = '<img alt="" loading="lazy">' +
+          (kind ? '<em class="tile-video"></em>' : "") + "<span></span>";
+        b.querySelector("img").src = post.thumb;
+        if (kind) b.querySelector("em").textContent = kind;
+        b.querySelector("span").textContent = (post.date || "") + (post.caption ? "　" + post.caption : "");
+        b.addEventListener("click", function () { pickPost(post, b); });
+        postGrid.appendChild(b);
+      });
+      postNext = next || "";
+      postMore.hidden = false;
+      postMoreBtn.hidden = !postNext;
+      postEnd.hidden = !!postNext;
+    };
+
+    var showPostMessage = function (text, isError) {
+      postGrid.innerHTML = "";
+      var p = document.createElement("p");
+      p.style.color = isError ? "#b03a24" : "#6e5a47";
+      p.textContent = text;
+      postGrid.appendChild(p);
+    };
+
+    igDraftOpen.addEventListener("click", function () {
+      postModal.classList.add("is-open");
+      if (postsLoaded) return;
+      postMore.hidden = true;
+      showPostMessage("インスタグラムから読み込んでいます…");
+      fetchPosts("")
+        .then(function (d) {
+          if (!d.configured) {
+            showPostMessage("インスタグラムのカギがまだ登録されていません。本文の「本文に画像を入れる」→「インスタから選ぶ」から、先に登録してください。", true);
+            return;
+          }
+          if (d.error) { showPostMessage(d.error, true); return; }
+          if (!d.items.length) { showPostMessage("投稿が見つかりませんでした。"); return; }
+          postGrid.innerHTML = "";
+          postsLoaded = true;
+          addPosts(d.items, d.next);
+        })
+        .catch(function () { showPostMessage("読み込みに失敗しました。", true); });
+    });
+
+    postMoreBtn.addEventListener("click", function () {
+      if (!postNext) return;
+      postMoreBtn.disabled = true;
+      postMoreBtn.textContent = "読み込んでいます…";
+      var reset = function () {
+        postMoreBtn.disabled = false;
+        postMoreBtn.textContent = "もっと前の投稿を見る";
+      };
+      fetchPosts(postNext)
+        .then(function (d) {
+          reset();
+          if (d.error || !d.items) { toast(d.error || "読み込めませんでした。", true); return; }
+          addPosts(d.items, d.next);
+        })
+        .catch(function () { reset(); toast("読み込みに失敗しました。", true); });
+    });
+
+    document.getElementById("igPostClose").addEventListener("click", closePosts);
+    postModal.addEventListener("click", function (e) { if (e.target === postModal) closePosts(); });
+    document.addEventListener("keydown", function (e) {
+      if (e.key === "Escape" && postModal.classList.contains("is-open")) closePosts();
+    });
+  }
+
   /* ------------------------------------------- ホームページへの自動送信の状況 */
   // 保存すると、編集画面が裏で GitHub へ送る。その進み具合を画面の上に出す。
   var sendState = document.getElementById("sendState");

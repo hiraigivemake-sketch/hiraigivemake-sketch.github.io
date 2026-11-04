@@ -154,11 +154,15 @@ IG_FIELDS_ONE = "id,media_type,media_url,thumbnail_url"
 IG_PAGE_SIZE = 24
 
 
-def ig_recent(limit: int = IG_PAGE_SIZE, after: str = "") -> dict:
-    """投稿を写真つきで一覧にする。複数枚投稿は1枚ずつ並べる。
+# 一覧で受け取った投稿の文章。毎回くり返し出てくる「決まり文句」を見分けるのに使う
+IG_CAPTIONS: dict[str, str] = {}
+
+
+def ig_page(limit: int = IG_PAGE_SIZE, after: str = "") -> tuple[list, str]:
+    """投稿を1ページ分受け取る。返り値は（投稿の一覧, 続きの印）。
 
     after に前回の「続きの印」を渡すと、その続き（より前の投稿）を返す。
-    返り値の next が空なら、それより前の投稿はない。
+    続きの印が空なら、それより前の投稿はない。
     """
     params = {"limit": limit}
     if after:
@@ -168,9 +172,20 @@ def ig_recent(limit: int = IG_PAGE_SIZE, after: str = "") -> dict:
     except Exception:
         # children が使えない場合でも、1枚目だけは出せるようにする
         data = ig_get("me/media", fields=ig.FIELDS, **params)
+    paging = data.get("paging") or {}
+    nxt = ((paging.get("cursors") or {}).get("after") or "") if paging.get("next") else ""
+    posts = data.get("data") or []
+    for post in posts:
+        if post.get("id") and post.get("caption"):
+            IG_CAPTIONS[str(post["id"])] = str(post["caption"])
+    return posts, nxt
 
+
+def ig_recent(limit: int = IG_PAGE_SIZE, after: str = "") -> dict:
+    """投稿を写真つきで一覧にする。複数枚投稿は1枚ずつ並べる。"""
+    posts, nxt = ig_page(limit, after)
     out = []
-    for post in (data.get("data") or []):
+    for post in posts:
         date = str(post.get("timestamp", ""))[:10]
         text = ig.tidy_caption(post.get("caption", ""))
         kids = ((post.get("children") or {}).get("data")) or []
@@ -195,9 +210,178 @@ def ig_recent(limit: int = IG_PAGE_SIZE, after: str = "") -> dict:
                             "video": post.get("media_type") == "VIDEO"})
 
     # 途中で切ると続きの投稿が抜けるので、受け取った分はすべて並べる
-    paging = data.get("paging") or {}
-    nxt = ((paging.get("cursors") or {}).get("after") or "") if paging.get("next") else ""
     return {"items": out, "next": nxt}
+
+
+# ------------------------------------------- インスタの投稿から記事の下書きを作る
+def ig_posts(limit: int = IG_PAGE_SIZE, after: str = "") -> dict:
+    """投稿を1件ずつ一覧にする（複数枚投稿も1件として）。記事づくりの投稿選び用。"""
+    posts, nxt = ig_page(limit, after)
+    out = []
+    for post in posts:
+        kids = ((post.get("children") or {}).get("data")) or []
+        src = ig.picture_of(post) or (ig.picture_of(kids[0]) if kids else "")
+        if not src:
+            continue
+        items = kids or [post]
+        out.append({
+            "id": str(post.get("id", "")),
+            "thumb": src,
+            "date": str(post.get("timestamp", ""))[:10],
+            "caption": ig.tidy_caption(post.get("caption", "")),
+            "count": len(items),
+            "videos": sum(1 for k in items if k.get("media_type") == "VIDEO"),
+        })
+    return {"items": out, "next": nxt}
+
+
+_ONLY_TAGS = re.compile(r"\s*(?:[#＃]\S+\s*)+")      # ハッシュタグだけの行
+_SPACER = re.compile(r"\s*[.．・。]\s*")              # インスタで行間をあけるための「.」だけの行
+_DIVIDER = re.compile(r"\s*[-ー－—―─━=＝_＿~〜・*＊⬜□◻◽▫︎️\s]{6,}")   # 「ーーー⬜︎ーーー」などの区切り線
+_ACCOUNT = re.compile(r"\s*[@＠][\w.]+\s*")           # 「@give.and.make」だけの行
+_GREETINGS = ("こんにちは", "こんばんは", "おはよう")
+_INSTA_ONLY = ("DM", "プロフィールのリンク", "プロフィールから")   # インスタでしか使えない案内
+
+
+def _norm(line: str) -> str:
+    """くらべる用に、絵文字・記号・空白を外した文字だけにする（表記のゆれに強くする）。"""
+    import unicodedata
+    text = unicodedata.normalize("NFKC", line)
+    return "".join(ch for ch in text if unicodedata.category(ch)[0] in "LN")
+
+
+def boilerplate_lines(captions: list[str]) -> set[str]:
+    """たくさんの投稿にくり返し出てくる行（＝決まり文句）を見つける。
+
+    求人の案内・「私たちが提供する看護は…」などは毎回ほぼ同じ文なので、
+    多くの投稿に同じ行がある。投稿ごとの本文は毎回ちがうので残る。
+    あいさつ（こんにちは！など）は本文の一部として残す。
+    """
+    import collections
+    count = collections.Counter()
+    for caption in captions:
+        # 「クリケアでは、」のような短い行は本文にもよく出るので、決まり文句とはみなさない
+        count.update({n for n in map(_norm, str(caption).replace(" ", "\n").split("\n"))
+                      if len(n) >= 8})
+    need = max(4, int(len(captions) * 0.15))
+    return {n for n, c in count.items() if c >= need and not n.startswith(_GREETINGS)}
+
+
+def _plain_title(line: str) -> str:
+    """タイトル用に、絵文字と飾りの記号を外す。"""
+    import unicodedata
+    kept = []
+    for ch in line:
+        cp = ord(ch)
+        if unicodedata.category(ch) == "So" or cp in (0xFE0F, 0x200D, 0x20E3) or 0x1F3FB <= cp <= 0x1F3FF:
+            continue
+        kept.append(ch)
+    title = re.sub(r"[#＃]\S+", "", "".join(kept))
+    title = re.sub(r"\s+", " ", title).strip(" 　:：")
+    return title[:60]
+
+
+def caption_to_post(caption: str, boilerplate: set[str] | None = None) -> tuple[str, str]:
+    """インスタの文章から（タイトル, 本文）を作る。
+
+    外すもの：ハッシュタグだけの行、区切り線、「@give.and.make」の行、
+    決まり文句（boilerplate に入っている行）。決まり文句が半分以上の段落は、段落ごと外す。
+    タイトルは、あいさつ以外の最初の行から絵文字を外したもの（あとで自由に直せる）。
+    """
+    boilerplate = boilerplate or set()
+    text = str(caption or "").replace("\r\n", "\n").replace(" ", "\n")
+
+    # 空行と区切り線で、段落に分ける
+    paragraphs, cur = [], []
+    for line in text.split("\n"):
+        if not line.strip() or _DIVIDER.fullmatch(line):
+            if cur:
+                paragraphs.append(cur)
+            cur = []
+        elif not _ONLY_TAGS.fullmatch(line) and not _SPACER.fullmatch(line):
+            cur.append(line.rstrip())
+    if cur:
+        paragraphs.append(cur)
+
+    def is_stock(line: str) -> bool:
+        return (_norm(line) in boilerplate or bool(_ACCOUNT.fullmatch(line))
+                or any(word in line for word in _INSTA_ONLY))
+
+    kept = []
+    for para in paragraphs:
+        # ほかのアカウント名だけの行（@○○）は外す。決まり文句かどうかの判定には数えない
+        lines = [line for line in para
+                 if not (_ACCOUNT.fullmatch(line) and _norm(line) not in boilerplate)]
+        if not lines:
+            continue
+        stock = [is_stock(line) for line in lines]
+        if sum(stock) * 2 >= len(lines):
+            # ほぼ決まり文句の段落は、まるごと外す（あいさつの行だけは残す）
+            lines = [line for line in lines if _norm(line).startswith(_GREETINGS)]
+        else:
+            lines = [line for line, s in zip(lines, stock) if not s]
+        if lines:
+            kept.append("\n".join(lines))
+    body = "\n\n".join(kept).strip()
+
+    title = ""
+    for line in body.split("\n"):
+        if _norm(line).startswith(_GREETINGS):
+            continue
+        title = _plain_title(line)
+        if title:
+            break
+    return title, body
+
+
+def ig_cover(media: dict) -> str:
+    """動画の表紙を写真として保存し、サイト内のパスを返す（サムネイル用）。"""
+    src = ig.picture_of(media)
+    if not src:
+        return ""
+    name = re.sub(r"\W", "", str(media.get("id", "")))[:32] + "_cover" + ig.extension_of(src)
+    dest = IG_DIR / name
+    if dest.exists() or ig.download(src, dest):
+        return "/assets/images/instagram/" + name
+    return ""
+
+
+def ig_draft(post_id: str) -> dict:
+    """インスタの投稿1件から、記事の下書き（タイトル・本文・サムネイル）を作る。
+
+    写真・動画はすべて取り込み、文章のあとに投稿と同じ順番で並べる。
+    """
+    post = ig_get(str(post_id), fields=IG_FIELDS_PICKER)
+    kids = ((post.get("children") or {}).get("data")) or []
+    items = kids or [post]
+
+    # 決まり文句を見分けるため、くらべる投稿が少なければ最近の投稿を読んでおく
+    if len(IG_CAPTIONS) < 40:
+        try:
+            ig_page(50)
+        except Exception:
+            pass
+    title, text = caption_to_post(post.get("caption", ""), boilerplate_lines(list(IG_CAPTIONS.values())))
+
+    paths, fell, skipped = [], 0, 0
+    for media in items:
+        try:
+            got = ig_import(str(media.get("id", "")))
+        except ValueError:
+            skipped += 1                       # 大きすぎる動画などは飛ばして続ける
+            continue
+        paths.append(got["path"])
+        fell += 1 if got.get("fallback") else 0
+
+    # サムネイルは最初の写真。写真がなければ、最初の動画の表紙を写真として保存して使う
+    thumb = next((p for p in paths if not p.startswith("/assets/videos/")), "")
+    if not thumb and items:
+        thumb = ig_cover(items[0])
+
+    body = "\n\n".join([text] + [f"![]({p})" for p in paths]).strip()
+    return {"title": title, "body": body + "\n", "thumbnail": thumb,
+            "date": str(post.get("timestamp", ""))[:10],
+            "count": len(paths), "fallback": fell, "skipped": skipped}
 
 
 def ig_message(e: Exception) -> str:
@@ -974,10 +1158,34 @@ def post_form(kind: str, filename: str | None, meta: dict, body: str) -> str:
   </div>
 </div>"""
 
+    # 新しいブログ記事は、インスタの投稿からまるごと下書きを作れる
+    from_ig = "" if not (is_new and kind == "blog") else """
+<div class="igdraft">
+  <button class="btn btn--primary" type="button" id="igDraftOpen">インスタの投稿から作る</button>
+  <p class="igdraft__note">投稿を選ぶと、タイトル・本文・写真や動画・サムネイルが自動で入ります。<br>
+    入ったあとも、ふつうの記事と同じように自由に書きかえられます。</p>
+</div>
+<div class="modal" id="igPostModal" role="dialog" aria-modal="true" aria-label="記事にするインスタの投稿を選ぶ">
+  <div class="modal__panel">
+    <div class="modal__head">
+      <span class="modal__title">記事にするインスタの投稿を選ぶ</span>
+      <button class="btn btn--ghost" type="button" id="igPostClose">閉じる</button>
+    </div>
+    <div class="modal__body">
+      <div class="pickgrid" id="igPostGrid"></div>
+      <div class="pickmore" id="igPostMore" hidden>
+        <button class="btn" type="button" id="igPostMoreBtn">もっと前の投稿を見る</button>
+        <p class="pickmore__end" id="igPostEnd" hidden>これより前の投稿はありません。</p>
+      </div>
+    </div>
+  </div>
+</div>"""
+
     return f"""
 <h1 class="page-title">{title}</h1>
 <p class="page-note">{esc(filename or "新しく作成します")}</p>
 {status}
+{from_ig}
 
 <details class="section" open>
   <summary>記事の情報</summary>
@@ -1163,6 +1371,16 @@ class Handler(BaseHTTPRequestHandler):
                 except Exception as e:
                     return self.send_json({"configured": True, "items": [],
                                            "error": ig_message(e)})
+            if p == "/api/instagram/posts":
+                if not ig_token():
+                    return self.send_json({"configured": False, "items": []})
+                query = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+                after = (query.get("after") or [""])[0]
+                try:
+                    return self.send_json({"configured": True, **ig_posts(after=after)})
+                except Exception as e:
+                    return self.send_json({"configured": True, "items": [],
+                                           "error": ig_message(e)})
             if p.startswith("/page/"):
                 name = p[6:]
                 return self.send_html(shell("編集", view_page(name), "page:" + name))
@@ -1321,6 +1539,14 @@ class Handler(BaseHTTPRequestHandler):
                                            **ig_import(self.body_json().get("id", ""))})
                 except Exception as e:
                     return self.send_json({"ok": False, "error": ig_message(e)})
+
+            if p == "/api/instagram/draft":
+                try:
+                    return self.send_json({"ok": True,
+                                           **ig_draft(self.body_json().get("id", ""))})
+                except Exception as e:
+                    return self.send_json({"ok": False, "error": str(e) if isinstance(e, ValueError)
+                                           else ig_message(e)})
 
             # --- 画像削除 ---------------------------------------------
             if p == "/api/delete-image":
