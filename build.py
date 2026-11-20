@@ -564,6 +564,15 @@ def build(include_future: bool = False) -> dict:
             fingerprint.update(f.read_bytes())
     site["asset_version"] = fingerprint.hexdigest()[:8]
 
+    # ページの安全設定（head.html の Content-Security-Policy）で、外へ送ってよい先は
+    # フォームの送信先だけにする。送信先を変えても、ここで自動的についていく。
+    form_origins = set()
+    for page in pages.values():
+        m = re.match(r"https://[\w.\-]+(:\d+)?", (page.get("form") or {}).get("endpoint") or "")
+        if m:
+            form_origins.add(m.group(0))
+    site["form_origins"] = " ".join(sorted(form_origins))
+
     def base_ctx(page: dict, extra: dict | None = None) -> dict:
         ctx = {
             "site": site,
@@ -665,7 +674,8 @@ def main() -> None:
         handler = lambda *a, **kw: http.server.SimpleHTTPRequestHandler(
             *a, directory=str(DIST), **kw
         )
-        with socketserver.TCPServer(("", port), handler) as httpd:
+        # このパソコンの中からだけ見られるようにする（同じ Wi-Fi の他の機器からは見えない）
+        with socketserver.TCPServer(("127.0.0.1", port), handler) as httpd:
             print(f"🌐 http://localhost:{port} で確認できます（Ctrl+C で終了）")
             httpd.serve_forever()
 

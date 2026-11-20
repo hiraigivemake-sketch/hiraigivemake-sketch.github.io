@@ -53,6 +53,9 @@ import fetch_instagram as ig  # noqa: E402
 import send_to_github as sender  # noqa: E402
 
 IMAGE_EXT = {".webp", ".jpg", ".jpeg", ".png", ".gif", ".svg", ".avif"}
+POST_KINDS = ("blog", "recruit")
+# 管理画面を開くときのアドレス。これ以外の名前で届いた操作は受け付けない
+ALLOWED_HOSTS = {f"localhost:{PORT}", f"127.0.0.1:{PORT}"}
 
 
 import hashlib
@@ -98,6 +101,22 @@ def safe_image_path(web_path: str) -> Path:
     if IMAGES.resolve() not in target.parents or not target.is_file():
         raise ValueError("画像が見つかりません")
     return target
+
+
+def inside(base: Path, *parts: str) -> Path:
+    """base フォルダの中に限って、ファイルの場所を組み立てる（外を指していればエラー）。"""
+    root = base.resolve()
+    target = root.joinpath(*parts).resolve()
+    if target != root and root not in target.parents:
+        raise ValueError("場所が正しくありません")
+    return target
+
+
+def post_path(kind: str, filename: str) -> Path:
+    """記事ファイルの場所。blog・recruit フォルダの .md だけを扱う。"""
+    if kind not in POST_KINDS or not filename.endswith(".md"):
+        raise ValueError("記事の場所が正しくありません")
+    return inside(CONTENT / kind, filename)
 
 
 def bundle(files: list) -> tuple:
@@ -269,7 +288,9 @@ SPECIAL_PAGES = {
 def page_path(name: str):
     if name in SPECIAL_PAGES:
         return SPECIAL_PAGES[name][0]()
-    return CONTENT / "pages" / f"{name}.json"
+    if not re.fullmatch(r"[\w\-]+", name):
+        raise ValueError("ページの名前が正しくありません")
+    return inside(CONTENT / "pages", f"{name}.json")
 
 
 # ---------------------------------------------- HTML を「やさしい表記」に変換
@@ -661,6 +682,8 @@ def savebar(url: str, note: str = "", preview_kind: str = "") -> str:
 
 # ================================================================= 記事
 def post_files(kind: str) -> list[Path]:
+    if kind not in POST_KINDS:
+        raise ValueError("記事の種類が正しくありません")
     return sorted((CONTENT / kind).glob("*.md"), reverse=True)
 
 
@@ -1007,7 +1030,7 @@ def post_form(kind: str, filename: str | None, meta: dict, body: str) -> str:
 
 
 def view_post(kind: str, filename: str) -> str:
-    meta, body = read_post(CONTENT / kind / filename)
+    meta, body = read_post(post_path(kind, filename))
     return post_form(kind, filename, meta, body)
 
 
@@ -1088,11 +1111,33 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, *a):
         pass
 
+    # -- 受付の確認 -------------------------------------------------------
+    def is_allowed(self) -> bool:
+        """このパソコンで開いた管理画面からの操作だけを受け付ける。
+
+        ほかのサイトを見ているときに、そのサイトが裏でこの管理画面を
+        操作しようとしても、ここで断ります。
+        """
+        if self.headers.get("Host", "") not in ALLOWED_HOSTS:
+            return False
+        if self.command == "POST":
+            origin = self.headers.get("Origin")
+            if origin is not None:
+                return origin in {"http://" + h for h in ALLOWED_HOSTS}
+            referer = self.headers.get("Referer")
+            if referer is not None:
+                parts = urllib.parse.urlsplit(referer)
+                return parts.scheme == "http" and parts.netloc in ALLOWED_HOSTS
+        return True
+
     # -- 送出 -----------------------------------------------------------
     def send_html(self, body: bytes, status: int = 200):
         self.send_response(status)
         self.send_header("Content-Type", "text/html; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
+        # 管理画面をほかのサイトの中に埋め込ませない
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("Content-Security-Policy", "frame-ancestors 'none'")
         self.end_headers()
         self.wfile.write(body)
 
@@ -1139,12 +1184,14 @@ class Handler(BaseHTTPRequestHandler):
 
     # -- GET ------------------------------------------------------------
     def do_GET(self):
+        if not self.is_allowed():
+            return self.send_error(403)
         p = urllib.parse.unquote(urllib.parse.urlparse(self.path).path)
         try:
             if p == "/":
                 return self.send_html(shell("ホーム", view_home()))
             if p.startswith("/static/"):
-                return self.send_file(ADMIN / "static" / p[len("/static/"):])
+                return self.send_file(inside(ADMIN / "static", p[len("/static/"):]))
             if p == "/images":
                 return self.send_html(shell("画像ライブラリ", view_images(), "images"))
             if p == "/check":
@@ -1174,12 +1221,16 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send_html(shell("新規作成", view_new(kind), "list:" + kind))
             if p.startswith("/post/"):
                 _, _, kind, name = p.split("/", 3)
-                meta, _ = read_post(CONTENT / kind / name)
+                meta, _ = read_post(post_path(kind, name))
                 slug = meta.get("slug") or Path(name).stem
                 return self.send_html(shell("記事の編集", view_post(kind, name), "list:" + kind,
                                             f"{PREVIEW_URL}{kind}/{slug}/"))
             if p.startswith("/asset/"):
-                return self.send_file(ROOT / p[len("/asset/"):])
+                # 写真などの素材（assets フォルダ）だけを見せる
+                rel = p[len("/asset/"):]
+                if rel.startswith("assets/"):
+                    rel = rel[len("assets/"):]
+                return self.send_file(inside(ROOT / "assets", rel))
             if p.startswith("/preview"):
                 # プレビューは別ポートのサーバーが担当する（CSS や画像のパスを本番と同じにするため）
                 return self.redirect(PREVIEW_URL + p[len("/preview"):].lstrip("/"))
@@ -1195,6 +1246,8 @@ class Handler(BaseHTTPRequestHandler):
         return json.loads(self.body_bytes().decode("utf-8"))
 
     def do_POST(self):
+        if not self.is_allowed():
+            return self.send_error(403)
         p = urllib.parse.unquote(urllib.parse.urlparse(self.path).path)
         try:
             # --- ページ保存 -------------------------------------------
@@ -1231,12 +1284,12 @@ class Handler(BaseHTTPRequestHandler):
                     meta["slug"] = slug
                     meta["date"] = date
                     filename = f"{date}-{slug}.md"
-                    target = CONTENT / kind / filename
+                    target = post_path(kind, filename)
                     if target.exists():
                         return self.send_json({"ok": False, "error": "同じ名前の記事がすでにあります"})
                 else:
                     _, _, _, kind, filename = p.split("/", 4)
-                    target = CONTENT / kind / filename
+                    target = post_path(kind, filename)
                     old_meta, _ = read_post(target)
                     meta = {**old_meta, **meta}
                 # 保存したら記事の一覧に戻る（どこに入ったかが分かるように）
@@ -1339,7 +1392,7 @@ class Handler(BaseHTTPRequestHandler):
             # --- 記事削除 ---------------------------------------------
             if p.startswith("/delete/"):
                 _, _, kind, filename = p.split("/", 3)
-                target = CONTENT / kind / filename
+                target = post_path(kind, filename)
                 trash = CONTENT / "_trash"
                 trash.mkdir(exist_ok=True)
                 if target.exists():

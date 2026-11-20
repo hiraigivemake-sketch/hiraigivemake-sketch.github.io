@@ -2,6 +2,13 @@
 (function () {
   "use strict";
 
+  /* ---------------------------------------------- 暗号化された通信（https）に切り替え
+     http:// で開かれたときは、同じページを https:// で開き直します。 */
+  if (location.protocol === "http:" && location.hostname === "giveandmake-c.com") {
+    location.replace("https://" + location.host + location.pathname + location.search + location.hash);
+    return;
+  }
+
   /* ---------------------------------------------- モバイルメニュー開閉 */
   var menuBtn = document.querySelector(".header__menu-btn");
   if (menuBtn) {

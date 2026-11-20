@@ -33,11 +33,21 @@ $CONFIG = array(
     // 送信された方へ自動返信を送るか
     'auto_reply' => true,
 
+    // 自動返信に、入力された内容を書き写すか
+    // ※ 書き写すと、他人のアドレスを入れて迷惑メールの中継に悪用されることがあるため、
+    //   書き写さない（false）をおすすめします。内容は事業所あての通知メールに届きます。
+    'reply_with_content' => false,
+
+    // 同じ送信元から、この時間（秒）のあいだに受け付ける回数の上限（迷惑送信よけ）
+    'rate_limit'  => 5,
+    'rate_window' => 3600,
+
     // フォームを設置しているホームページのアドレス（ここ以外からの送信は受け付けません）
     'allowed_origins' => array(
         'https://giveandmake-c.com',
         'https://www.giveandmake-c.com',
         'https://hiraigivemake-sketch.github.io',
+        'http://giveandmake-c.com',   // https に統一されるまでの間だけ
         'http://localhost:8000',
     ),
 
@@ -83,10 +93,12 @@ mb_internal_encoding('UTF-8');
 date_default_timezone_set('Asia/Tokyo');
 
 header('Content-Type: text/plain; charset=UTF-8');
+header_remove('X-Powered-By');   // サーバーの種類や版を外に知らせない
 
 // --- 送信元ページの確認（別サイトからの悪用を防ぐ）-------------------
 $origin = isset($_SERVER['HTTP_ORIGIN']) ? $_SERVER['HTTP_ORIGIN'] : '';
-if ($origin !== '' && in_array($origin, $CONFIG['allowed_origins'], true)) {
+$origin_ok = ($origin !== '' && in_array($origin, $CONFIG['allowed_origins'], true));
+if ($origin_ok) {
     header('Access-Control-Allow-Origin: ' . $origin);
     header('Vary: Origin');
 }
@@ -102,6 +114,13 @@ if ($_SERVER['REQUEST_METHOD'] === 'OPTIONS') {
 if ($_SERVER['REQUEST_METHOD'] !== 'POST') {
     http_response_code(405);
     echo 'このページは直接開けません。';
+    exit;
+}
+
+// ブラウザが「別のサイトから送った」と知らせてきたものは受け付けない
+if ($origin !== '' && !$origin_ok) {
+    http_response_code(403);
+    echo 'このページからは送信できません。';
     exit;
 }
 
@@ -155,6 +174,12 @@ if ($errors) {
     fail(422, implode("\n", $errors));
 }
 
+// ③ 同じ送信元から短時間に何度も送られてきたら止める（迷惑送信よけ）
+if (too_many($CONFIG['log_dir'], $CONFIG['rate_limit'], $CONFIG['rate_window'])) {
+    fail(429, "短時間に続けて送信されたため、受け付けを止めています。\n"
+            . 'お手数ですが、時間をおいて送り直すか、お電話（0745-76-5825）でご連絡ください。');
+}
+
 // --- メールの本文を組み立てる --------------------------------------
 $lines = array();
 foreach ($form['fields'] as $key => $def) {
@@ -192,16 +217,28 @@ foreach ($CONFIG['to'] as $to) {
 // --- 送信された方へ自動返信 ----------------------------------------
 if ($CONFIG['auto_reply'] && $visitor_email !== '') {
     $reply_subject = '【クリケア訪問看護ステーション】' . $form['title'] . 'を受け付けました';
-    $reply_body =
-        ($visitor_name !== '' ? $visitor_name . ' 様' . "\n\n" : '') .
-        "この度はご連絡いただき、誠にありがとうございます。\n" .
-        "以下の内容で承りました。担当者より改めてご連絡いたしますので、少々お待ちください。\n" .
-        "\n" .
-        "※このメールは自動送信です。ご返信いただいても対応いたしかねます。\n" .
-        "\n" .
-        "─────────────────────\n" .
-        $content .
-        "─────────────────────\n" .
+    if ($CONFIG['reply_with_content']) {
+        $reply_body =
+            ($visitor_name !== '' ? $visitor_name . ' 様' . "\n\n" : '') .
+            "この度はご連絡いただき、誠にありがとうございます。\n" .
+            "以下の内容で承りました。担当者より改めてご連絡いたしますので、少々お待ちください。\n" .
+            "\n" .
+            "※このメールは自動送信です。ご返信いただいても対応いたしかねます。\n" .
+            "\n" .
+            "─────────────────────\n" .
+            $content .
+            "─────────────────────\n";
+    } else {
+        $reply_body =
+            "この度はご連絡いただき、誠にありがとうございます。\n" .
+            $form['title'] . 'を ' . date('Y/m/d H:i') . " に承りました。\n" .
+            "担当者より改めてご連絡いたしますので、少々お待ちください。\n" .
+            "\n" .
+            "※このメールは自動送信です。ご返信いただいても対応いたしかねます。\n" .
+            "※お心当たりのない場合は、どなたかがお客様のメールアドレスを誤って入力した可能性があります。\n" .
+            "　お手数ですが、このメールは破棄してください。\n";
+    }
+    $reply_body .=
         "\n" .
         "クリケア訪問看護ステーション\n" .
         "株式会社GIVE&MAKE\n" .
@@ -280,6 +317,13 @@ function save_log($dir, $form_id, $text) {
     if (!file_exists($index)) {
         @file_put_contents($index, "<?php exit; ?>\n");
     }
+    // 念のため、フォルダそのものを外から開けないようにする（二重の備え）
+    $deny = $dir . '/.htaccess';
+    if (!file_exists($deny)) {
+        @file_put_contents($deny,
+            "<IfModule mod_authz_core.c>\n  Require all denied\n</IfModule>\n"
+          . "<IfModule !mod_authz_core.c>\n  Order allow,deny\n  Deny from all\n</IfModule>\n");
+    }
 
     $file = $dir . '/' . $form_id . '-' . date('Y-m') . '.php';
     if (!file_exists($file)) {
@@ -287,4 +331,43 @@ function save_log($dir, $form_id, $text) {
     }
     $entry = str_repeat('=', 50) . "\n" . date('Y/m/d H:i:s') . "\n" . $text . "\n";
     @file_put_contents($file, $entry, FILE_APPEND | LOCK_EX);
+}
+
+/** 同じ送信元からの短時間の連続送信を数える。上限を超えていれば true
+ *
+ * 送信元のアドレスはそのまま残さず、元に戻せない形（ハッシュ）にして数えます。
+ */
+function too_many($dir, $limit, $window) {
+    if ($limit <= 0) { return false; }
+    if (!is_dir($dir)) {
+        @mkdir($dir, 0700, true);
+    }
+    $fp = @fopen($dir . '/_rate.php', 'c+');
+    if (!$fp) { return false; }   // 数えられないときは止めない（お問い合わせを失わないため）
+    flock($fp, LOCK_EX);
+    $raw = stream_get_contents($fp);
+    $pos = strpos($raw, "\n");
+    $data = json_decode($pos === false ? '' : substr($raw, $pos + 1), true);
+    if (!is_array($data)) { $data = array(); }
+
+    $now = time();
+    foreach ($data as $k => $times) {
+        $data[$k] = array();
+        foreach ((array)$times as $t) {
+            if ($t > $now - $window) { $data[$k][] = $t; }
+        }
+        if (!$data[$k]) { unset($data[$k]); }
+    }
+    $ip  = isset($_SERVER['REMOTE_ADDR']) ? $_SERVER['REMOTE_ADDR'] : '';
+    $key = hash('sha256', $ip . '|' . __FILE__);
+    $over = isset($data[$key]) && count($data[$key]) >= $limit;
+    if (!$over) { $data[$key][] = $now; }
+
+    ftruncate($fp, 0);
+    rewind($fp);
+    fwrite($fp, "<?php exit; ?>\n" . json_encode($data));
+    fflush($fp);
+    flock($fp, LOCK_UN);
+    fclose($fp);
+    return $over;
 }
