@@ -61,6 +61,28 @@ def check_posts() -> None:
                 notes.append(f"[記事] {path.relative_to(ROOT)} にサムネイル画像が設定されていません")
 
 
+# ------------------------------------------------------------------ 2b. 安全
+# 文章の中に、プログラムを動かす書き方が紛れ込んでいないかを確認する。
+# （ページの安全設定で動かないようにしてあるが、公開する前に止める）
+UNSAFE = [
+    (re.compile(r"<\s*script\b", re.I), "<script>"),
+    (re.compile(r"<\s*(iframe|object|embed)\b", re.I), "埋め込み（iframe など）"),
+    (re.compile(r"javascript\s*:", re.I), "javascript: のリンク"),
+    (re.compile(r"<[^>]+\son[a-z]+\s*=", re.I), "on…= の書き方"),
+]
+
+
+def check_unsafe() -> None:
+    for path in sorted(CONTENT.rglob("*")):
+        if path.suffix not in (".md", ".json") or "_trash" in path.parts:
+            continue
+        text = path.read_text(encoding="utf-8")
+        for pattern, label in UNSAFE:
+            if pattern.search(text):
+                add(f"[安全] {path.relative_to(ROOT)} に {label} が含まれています。"
+                    "ホームページでは使えない書き方なので、削除してください")
+
+
 # ------------------------------------------------------------------ 3. 出力物
 def check_dist() -> None:
     if not DIST.exists():
@@ -131,6 +153,7 @@ def main() -> None:
 
     check_json()
     check_posts()
+    check_unsafe()
     check_dist()
     check_unused_images()
     if "--external" in sys.argv:
